@@ -41,6 +41,11 @@ if "ROI_MIN_BPS" in _code or "dynamic_roi_target_pct" in _code:
     bad.append("sigma 地板已删除, 不应再出现")
 if "self._hold_since = 0.0" not in src:
     bad.append("_hold_since 未在 __init__ 初始化")
+_cls = src.split("def execute_atomic_close")[1][:4000] if "def execute_atomic_close" in src else ""
+if re.search(r"S_now", _cls) and "_s_now = self.compute_implied_s" not in _cls:
+    bad.append("execute_atomic_close 的 S_now 未定义 (平仓会 NameError)")
+if "_has_pos" not in src:
+    bad.append("开仓门禁缺少『已有持仓则不加仓』保护")
 print("LINT:", "PASS" if not bad else "FAIL")
 for b in bad:
     print("  -", b)

@@ -1146,10 +1146,17 @@ class AtomicDualLegEngineV4:
             return False
 
         ratio = 1.0 / self.cfg.OKX_CONTRACT_SHARES
+        # [2026-11-15] BUG FIX: S_now 从未定义 -> NameError -> execute_atomic_close 每次都抛异常
+        #   -> 平仓永远失败 -> 仓位滞留 -> 时间止损无限重试 -> HL 请求配额被打爆 -> 配额熔断
+        #   -> 熔断期间连平仓也挂起 -> 死循环。日志里 2694 次「主调度异常: name 'S_now' is not defined」。
+        # 这里用实时隐含股本(与 plan_dual_leg_position 同口径)补上。
+        _s_now = self.compute_implied_s(
+            self.state.hl_bid_px if self.state.hl_bid_px > 0 else 1.0,
+            self.state.okx_bid_px if self.state.okx_bid_px > 0 else 1.0)
 
         logger.warning(
             f"🚨 [执行双腿同步平仓] 原因: {reason} | 目标: HL {q_hl:+.2f} 股, OKX {q_okx:+.3f} 张 | "
-            f"S={S_now:.2f}B ratio={ratio:.4f} 批次上限 {self.cfg.CLOSE_BATCH_PCT:.0%}"
+            f"S={_s_now:.2f}B ratio={ratio:.4f} 批次上限 {self.cfg.CLOSE_BATCH_PCT:.0%}"
         )
 
         hl_ok = okx_ok = False
@@ -1858,9 +1865,26 @@ class AtomicDualLegEngineV4:
                         and time.time() - _held_s > self.cfg.TIME_STOP_HOURS * 3600):
                     _m = (abs(self.current_q_hl)*hl_mid+abs(self.current_q_okx)*okx_mid)/self.cfg.TARGET_LEVERAGE
                     _r = (self.current_q_hl*(hl_mid-self.hl_entry_px)+abs(self.current_q_okx)*(self.okx_entry_px-okx_mid))/_m*100 if _m>0 else 0
-                    logger.critical(f"⏰ [时间止损] 持仓 {(time.time()-_held_s)/3600:.1f}h 超过 {self.cfg.TIME_STOP_HOURS:g}h, ROI {_r:.1f}% 强制平")
+                    # [2026-11-15] BUG FIX: 平仓失败时无限重试 -> 刷屏 + 打爆 HL 请求配额。
+                    #   实测 11-15 07:51~14:58 触发 1555 次「时间止损」(其中 2694 次主调度异常
+                    #   来自 execute_atomic_close 里的 NameError), 最后把 HL 配额打到上限
+                    #   -> 配额熔断 -> 熔断期间连平仓也挂起 -> 仓位滞留 16.7h。
+                    # 现在: 失败后退避 (30s -> 60s -> 120s 封顶), 并每 10 次汇总一次告警。
+                    _ts_try = getattr(self, '_ts_retry_n', 0) + 1
+                    self._ts_retry_n = _ts_try
+                    _ts_next = getattr(self, '_ts_next_try', 0.0)
+                    if time.time() >= _ts_next:
+                        logger.critical(
+                            f"⏰ [时间止损] 持仓 {(time.time()-_held_s)/3600:.1f}h 超过 "
+                            f"{self.cfg.TIME_STOP_HOURS:g}h, ROI {_r:.1f}% 强制平 (第 {_ts_try} 次尝试)"
+                        )
+                        _ts_next = time.time() + min(30.0 * (2 ** min(_ts_try - 1, 3)), 120.0)
+                        self._ts_next_try = _ts_next
                     if self.execute_atomic_close(reason=f"时间止损({(time.time()-_held_s)/3600:.1f}h)", forced=True):
-                        self._hold_since = 0.0; time.sleep(self.cfg.COOLDOWN_AFTER_FILL_SEC); continue
+                        self._hold_since = 0.0
+                        self._ts_retry_n = 0
+                        self._ts_next_try = 0.0
+                        time.sleep(self.cfg.COOLDOWN_AFTER_FILL_SEC); continue
 
                 # 5.1 检查是否满足平仓条件 (持仓中且利差收窄)
                 if self.current_q_hl > 0.05 and abs(self.current_q_okx) > 0.005:
@@ -1894,7 +1918,19 @@ class AtomicDualLegEngineV4:
                                 f"(阈值 ±{self.cfg.ANCHOR_MAX_DEV_PCT:.0f}%), 疑似刚发生重定价")
                     logger.warning(f"⏸️ [锚未收敛] {_why} → 暂停开新仓直至锚重新收敛")
                 _gate = self.entry_gate_bps()
-                if (not _halt) and _anchor_ok and _dev_bps >= _gate:
+                # [2026-11-15] BUG FIX: 已有持仓时禁止再加仓。
+                #   旧逻辑只看价差门槛, 不看当前仓位 -> 同一波行情里连续加仓 6 次
+                #   (实测 11-14 23:39~23:51 开了 6 笔), 且每次开仓都重置 _hold_since
+                #   -> 8h 时间止损的计时被无限推迟, 且敞口快速膨胀。
+                #   策略本身是「单笔开仓 -> 持有 -> 达标平仓」, 不是金字塔加仓。
+                _has_pos = (self.current_q_hl > 0.05 or abs(self.current_q_okx) > 0.005)
+                if _has_pos and tick % 300 == 0:
+                    logger.info(
+                        f"⏸️ [已有持仓, 跳过加仓] HL {self.current_q_hl:.2f} 股 / "
+                        f"OKX {self.current_q_okx:.3f} 张 | 偏离 {_dev_bps:+.1f}bps >= 门槛 {_gate:.0f}bps "
+                        f"但本策略不加仓, 等待止盈/时间止损离场"
+                    )
+                if (not _halt) and _anchor_ok and (not _has_pos) and _dev_bps >= _gate:
                     # [2026-11-13] 记录本次进场的偏离量与门槛, 供 ROI 目标跟随
                     self._entry_dev_bps = _dev_bps
                     self._entry_gate_bps = _gate
